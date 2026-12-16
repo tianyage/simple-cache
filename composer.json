@@ -2,7 +2,7 @@
   "name": "tianyage/simple-cache",
   "type": "library",
   "require": {
-    "php": ">8.0",
+    "php": ">=8.2",
     "ext-redis": "*"
   },
   "license": "MIT",

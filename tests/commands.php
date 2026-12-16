@@ -18,11 +18,16 @@ class Redis
 {
     public const ATOMIC = 0;
     public const OPT_PREFIX = 2;
+    public const OPT_SCAN = 4;
+    public const SCAN_RETRY = 1;
+    public const SCAN_PREFIX = 2;
 
     public array $pages = [];
     public array $batches = [];
     public int $mode = self::ATOMIC;
     public string $prefix = '';
+    public int $scanOptions = 0;
+    public array $patterns = [];
     public int $failBatch = 0;
 
     public function getMode(): int
@@ -30,9 +35,12 @@ class Redis
         return $this->mode;
     }
 
-    public function getOption(int $option): string
+    public function getOption(int $option): string|int
     {
-        return $this->prefix;
+        return match ($option) {
+            self::OPT_PREFIX => $this->prefix,
+            self::OPT_SCAN => $this->scanOptions,
+        };
     }
 
     public function scan(&$iterator, string $pattern, int $count): array|false
@@ -40,6 +48,8 @@ class Redis
         if (!$this->pages) {
             throw new RuntimeException('Unexpected SCAN');
         }
+        // 模拟 phpredis 的自动前缀，记录实际发给 Redis 的 MATCH 模式。
+        $this->patterns[] = ($this->scanOptions & self::SCAN_PREFIX) ? $this->prefix . $pattern : $pattern;
         [$iterator, $keys] = array_shift($this->pages);
         return $keys;
     }
@@ -82,6 +92,22 @@ foreach ([[[0, false]], [[1, ['a']], [1, false]], [[null, false]]] as $pages) {
 
 $redis->pages = [[0, []]];
 check(Cache::delMutil($redis, 'absent*') && !$redis->batches, 'Empty match must not send DEL');
+check(end($redis->patterns) === 'absent*', 'Pattern changed without a prefix');
+
+foreach ([0, Redis::SCAN_RETRY, Redis::SCAN_PREFIX, Redis::SCAN_PREFIX | Redis::SCAN_RETRY] as $options) {
+    $redis = new Redis();
+    $redis->prefix = 'user:';
+    $redis->scanOptions = $options;
+    // 模式与前缀同名时也应按逻辑键匹配，避免误删 user:42。
+    $redis->pages = [[1, ['user:user:12']], [0, ['user:user:13']]];
+    check(Cache::redisScan($redis, 'user:*') === ['user:user:12', 'user:user:13'], 'Expected full key names');
+    $redis->pages = [[0, ['user:user:12']]];
+    check(Cache::delMutil($redis, 'user:*'), 'Failed to delete prefixed keys');
+    check($redis->patterns === array_fill(0, 3, 'user:user:*'), "Wrong MATCH for scan options $options");
+    check($redis->batches === [['user:12']], 'DEL should receive a logical key');
+}
+
+$redis = new Redis();
 $redis->prefix = 'app:';
 $redis->pages = [[0, ['app:a', 'other:b', 'app:b', 'app:c']]];
 check(Cache::delMutil($redis, '*', 2), 'A zero DEL count is valid');

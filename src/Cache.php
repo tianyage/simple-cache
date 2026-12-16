@@ -73,6 +73,11 @@ class Cache
     {
         $config = self::loadConfig($store);
         
+        $hostname = $config['hostname'] ?? '127.0.0.1';
+        if (!is_string($hostname) || trim($hostname) === '') {
+            throw new RedisException("Redis配置'{$store}'的主机地址无效");
+        }
+        
         $port = $config['port'] ?? 6379;
         if (is_string($port) && preg_match('/^[0-9]+$/D', $port)) {
             $port = (int)$port;
@@ -90,16 +95,24 @@ class Cache
             ] as $key => $default
         ) {
             $value = $config[$key] ?? $default;
-            if (!is_numeric($value) || !is_finite((float)$value) || (float)$value < 0) {
+            
+            if (!is_numeric($value)) {
+                throw new RedisException("Redis配置'{$store}'的 {$key} 必须是数值");
+            }
+            
+            $value = (float)$value;
+            
+            if (!is_finite($value) || $value < 0) {
                 throw new RedisException("Redis配置'{$store}'的 {$key} 必须是非负有限数值");
             }
-            $config[$key] = (float)$value;
+            
+            $config[$key] = $value;
         }
         
         try {
             $redis     = new CacheConnection();
             $connected = $redis->connect(
-                $config['hostname'] ?? '127.0.0.1',
+                $hostname,
                 $port,
                 $config['timeout'],     // 建立连接的超时时间（秒）
                 null,
@@ -226,7 +239,7 @@ class Cache
     
     
     /**
-     * 模糊查找redis key
+     * 按逻辑键名扫描，返回包含前缀的完整键名。未设置前缀时原样使用匹配模式。
      *
      * @param Redis  $redis
      * @param string $pattern 要匹配的规则  'test_*'
@@ -244,6 +257,16 @@ class Cache
             throw new RedisException('不能在事务或管道中执行 SCAN');
         }
         
+        // 只读取调用方的选项。SCAN_PREFIX 可与 SCAN_RETRY 同时开启，此时由扩展添加前缀。
+        $prefix = (string)$redis->getOption(Redis::OPT_PREFIX);
+        if ($prefix !== '') {
+            $autoPrefix = defined('Redis::SCAN_PREFIX') && ($redis->getOption(Redis::OPT_SCAN) & Redis::SCAN_PREFIX);
+            if (!$autoPrefix) {
+                // 前缀是固定字符串，只有调用方传入的模式参与通配符匹配。
+                $pattern = addcslashes($prefix, '\\*?[]') . $pattern;
+            }
+        }
+
         $keys     = [];
         $iterator = null;
         $deadline = hrtime(true) + $timeout * 1_000_000_000;
@@ -261,6 +284,9 @@ class Cache
                 throw new RedisException('Redis SCAN 游标未推进');
             }
             foreach ($data ?: [] as $key) {
+                if ($prefix !== '' && !str_starts_with($key, $prefix)) {
+                    continue;
+                }
                 $keys[$key] = $key;
             }
         } while ($iterator !== 0 && $iterator !== '0');
@@ -269,7 +295,7 @@ class Cache
     }
     
     /**
-     * 按模式分批删除。先扫描完成，避免扫描超时导致部分删除。
+     * 使用与 redisScan() 相同的逻辑键名模式。先扫描完成，避免扫描超时导致部分删除。
      * 某一批执行失败时返回 false，已删除的批次不会回滚。
      */
     public static function delMutil(Redis $redis, string $key, int $batchSize = 1000): bool
@@ -281,18 +307,12 @@ class Cache
             throw new \InvalidArgumentException('batchSize 必须大于 0');
         }
         
-        $keys   = self::redisScan($redis, $key);
-        $prefix = (string)$redis->getOption(Redis::OPT_PREFIX);
-        $batch  = [];
+        $keys = self::redisScan($redis, $key);
+        $prefixLength = strlen((string)$redis->getOption(Redis::OPT_PREFIX));
+        $batch = [];
         foreach ($keys as $name) {
-            // SCAN 返回完整键名，而 phpredis 在 DEL 时会自动补前缀。
-            if ($prefix !== '') {
-                if (!str_starts_with($name, $prefix)) {
-                    continue;
-                }
-                $name = substr($name, strlen($prefix));
-            }
-            $batch[] = $name;
+            // redisScan() 返回完整键名，DEL 会自动加前缀，因此只去掉开头的一份前缀。
+            $batch[] = $prefixLength > 0 ? substr($name, $prefixLength) : $name;
             if (count($batch) === $batchSize) {
                 if ($redis->del($batch) === false) {
                     return false;
