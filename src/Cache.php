@@ -4,6 +4,7 @@ declare(strict_types=1);
 
 namespace Tianyage\SimpleCache;
 
+use ErrorException;
 use Exception;
 use Redis;
 use RedisException;
@@ -32,20 +33,32 @@ class Cache
             return self::createInstance($index, $store);
         }
         
-        // 每隔N秒检查一次连接状态
+        $redis       = self::$instances[$store][$index];
         $lastChecked = self::$lastCheckTime[$store][$index] ?? 0;
-        if (time() - $lastChecked > self::PING_INTERVAL) {
-            // 显式检查连接状态（捕获ping的异常）
-            try {
-                self::$instances[$store][$index]->ping();
-            } catch (RedisException) {
-                return self::reconnect($index, $store);
-            } finally {
-                self::$lastCheckTime[$store][$index] = time(); // 更新检查时间
-            }
+        // 调用方持有原生对象，可能自行 close() 或 select()。
+        if (self::getDbNum($redis) !== (string)$index) {
+            return self::reconnect($index, $store);
+        }
+        if (time() - $lastChecked < self::PING_INTERVAL) {
+            return $redis;
         }
         
-        return self::$instances[$store][$index];
+        try {
+            // 在事务或管道中 PING 会被排队，改变调用方 exec() 的返回值。
+            if ($redis->getMode() !== Redis::ATOMIC) {
+                return $redis;
+            }
+            $pong = $redis->ping();
+        } catch (RedisException|ErrorException) {
+            // Webman 会将 socket 写入警告转换为 ErrorException。
+            $pong = false;
+        }
+        
+        if ($pong === false) {
+            return self::reconnect($index, $store);
+        }
+        self::$lastCheckTime[$store][$index] = time();
+        return $redis;
     }
     
     /**
@@ -60,26 +73,67 @@ class Cache
     {
         $config = self::loadConfig($store);
         
+        $port = $config['port'] ?? 6379;
+        if (is_string($port) && preg_match('/^[0-9]+$/D', $port)) {
+            $port = (int)$port;
+        }
+        // 端口 0 可用于 Unix socket。
+        if (!is_int($port) || $port < 0 || $port > 65535) {
+            throw new RedisException("Redis配置'{$store}'的端口无效");
+        }
+        
+        // 超时单位为秒，支持小数和环境变量中的数字字符串。旧配置沿用 5 秒连接超时和默认读取行为。
+        foreach (
+            [
+                'timeout'      => 5.0,
+                'read_timeout' => 0.0,
+            ] as $key => $default
+        ) {
+            $value = $config[$key] ?? $default;
+            if (!is_numeric($value) || !is_finite((float)$value) || (float)$value < 0) {
+                throw new RedisException("Redis配置'{$store}'的 {$key} 必须是非负有限数值");
+            }
+            $config[$key] = (float)$value;
+        }
+        
         try {
-            $redis = new Redis();
-            $redis->connect(
+            $redis     = new CacheConnection();
+            $connected = $redis->connect(
                 $config['hostname'] ?? '127.0.0.1',
-                $config['port'] ?? 6379,
-                5, // 超时时间（秒）
+                $port,
+                $config['timeout'],     // 建立连接的超时时间（秒）
                 null,
-                300 // 重试间隔（毫秒）
+                300,                    // 重试间隔（毫秒）
+                $config['read_timeout'] // 等待 Redis 响应的超时时间（秒）
             );
             
-            if (!empty($config['password'])) {
-                $redis->auth($config['password']);
+            if (!$connected) {
+                throw new RedisException('connect() 返回 false');
             }
-            $redis->select($index); // 选择对应的数据库
+            $password = $config['password'] ?? '';
+            if (is_int($password)) {
+                $password = (string)$password;
+            }
+            if (!in_array(
+                    $password,
+                    [
+                        '',
+                        false,
+                        [],
+                    ],
+                    true
+                ) && !$redis->auth($password)) {
+                throw new RedisException('Redis 认证失败');
+            }
+            if (!$redis->select($index)) {
+                throw new RedisException("选择 Redis 数据库 {$index} 失败");
+            }
             self::$instances[$store][$index]     = $redis;
             self::$lastCheckTime[$store][$index] = time();
             
             return $redis;
         } catch (Exception $e) {
-            throw new RedisException("连接 Redis 失败: " . $e->getMessage());
+            throw new RedisException("连接 Redis 失败: " . $e->getMessage(), 0, $e);
         }
     }
     
@@ -93,18 +147,12 @@ class Cache
      */
     private static function reconnect(int $index, string $store): Redis
     {
-        // 移除旧实例（会自动触发连接关闭 ->close() ）
-        unset(self::$instances[$store][$index]);
+        unset(self::$instances[$store][$index], self::$lastCheckTime[$store][$index]);
         
         try {
-            // 重新创建连接
             return self::createInstance($index, $store);
         } catch (Exception $e) {
-            // 确保实例被清理
-            if (isset(self::$instances[$store][$index])) {
-                unset(self::$instances[$store][$index]);
-            }
-            throw new RedisException("Redis 重连失败: " . $e->getMessage());
+            throw new RedisException("Redis 重连失败: " . $e->getMessage(), 0, $e);
         }
     }
     
@@ -117,22 +165,20 @@ class Cache
      */
     private static function loadConfig(string $store = self::DEFAULT_STORE): array
     {
-        if (empty(self::$configs[$store])) {
+        if (self::$configs === []) {
             $configPath = self::resolveConfigPath();
-            
             try {
                 self::$configs = require $configPath;
-                
-                // 选择指定配置
-                if (empty(self::$configs[$store])) {
-                    throw new RedisException("Redis配置'{$store}'不存在");
-                }
             } catch (Throwable $e) {
-                throw new RedisException("加载Redis配置失败({$configPath}): " . $e->getMessage());
+                throw new RedisException("加载Redis配置失败({$configPath}): " . $e->getMessage(), 0, $e);
             }
         }
         
-        return self::$configs[$store];
+        $config = self::$configs[$store] ?? null;
+        if (!is_array($config) || $config === []) {
+            throw new RedisException("Redis配置'{$store}'不存在或格式错误");
+        }
+        return $config;
     }
     
     /**
@@ -162,30 +208,20 @@ class Cache
     /**
      * 获取某项配置
      */
-    public static function config(string $key = '', array|string $default = '', string $store = self::DEFAULT_STORE): array|string
+    public static function config(string $key = '', mixed $default = '', string $store = self::DEFAULT_STORE): mixed
     {
         $config = self::loadConfig($store);
-        
-        // 无参数时获取所有
         if ($key === '') {
             return $config;
         }
         
-        // 获取单级配置
-        if (!str_contains($key, '.')) {
-            return $config[$key] ?? $default;
-        }
-        
-        // 获取二级配置
-        $parts = explode('.', $key);  // 按.拆分成多维数组进行判断
-        foreach ($parts as $part) {
+        foreach (explode('.', $key) as $part) {
             if (!is_array($config) || !array_key_exists($part, $config)) {
                 return $default;
             }
             $config = $config[$part];
         }
-        
-        return $config;
+        return $config ?? $default;
     }
     
     
@@ -201,82 +237,96 @@ class Cache
      */
     public static function redisScan(Redis $redis, string $pattern, int $count = 5000, int $timeout = 30): array
     {
-        $keyArr    = [];
-        $startTime = time();
+        if ($count <= 0 || $timeout <= 0) {
+            throw new \InvalidArgumentException('count 和 timeout 必须大于 0');
+        }
+        if ($redis->getMode() !== Redis::ATOMIC) {
+            throw new RedisException('不能在事务或管道中执行 SCAN');
+        }
         
-        while (true) {
-            // 检查是否超时
-            if ((time() - $startTime) > $timeout) {
+        $keys     = [];
+        $iterator = null;
+        $deadline = hrtime(true) + $timeout * 1_000_000_000;
+        do {
+            $previous = $iterator;
+            $data     = $redis->scan($iterator, $pattern, $count);
+            if (hrtime(true) > $deadline) {
                 throw new RedisException("redisScan超时{$timeout}秒");
             }
-            
-            // $iterator 下条数据的坐标
-            $data   = $redis->scan($iterator, $pattern, $count);
-            $keyArr = array_merge($keyArr, $data ?: []);
-            
-            // 迭代结束，未找到匹配
-            if ($iterator === 0 || $iterator === '0') { //（兼容字符串 "0" 和整数 0）
-                break;
+            if ($data === false && $previous === null && (string)$iterator === '0') {
+                throw new RedisException('Redis SCAN 执行失败');
             }
-            
-            // 异常处理
-            if ($iterator === null) {
-                throw new RedisException("Redis SCAN iterator is null");
+            // 空页并不代表遍历结束，但非零游标停滞会造成重复请求。
+            if ($iterator === null || ($previous !== null && (string)$previous === (string)$iterator)) {
+                throw new RedisException('Redis SCAN 游标未推进');
             }
-            //            if ($iterator === null) { //"游标为null了，重置为0，继续扫描"
-            //                $iterator = "0";
-            //            }
-        }
-        //        $keyArr = array_flip($keyArr);
-        //        $keyArr = array_flip($keyArr);
-        return $keyArr;
+            foreach ($data ?: [] as $key) {
+                $keys[$key] = $key;
+            }
+        } while ($iterator !== 0 && $iterator !== '0');
+        
+        return array_values($keys);
     }
     
     /**
-     * 批量删除（pip管道模式）
-     *
-     * @param Redis  $redis
-     * @param string $key 支持模糊搜索[*] exp: test1_*
-     * @param int    $batchSize
-     *
-     * @return true
+     * 按模式分批删除。先扫描完成，避免扫描超时导致部分删除。
+     * 某一批执行失败时返回 false，已删除的批次不会回滚。
      */
     public static function delMutil(Redis $redis, string $key, int $batchSize = 1000): bool
     {
-        $keys = self::redisScan($redis, $key); // 模糊扫描查找
+        if ($key === '') {
+            throw new \InvalidArgumentException('删除模式不能为空');
+        }
+        if ($batchSize <= 0) {
+            throw new \InvalidArgumentException('batchSize 必须大于 0');
+        }
         
-        if (count($keys) > 0) {
-            $pipe = $redis->multi($redis::PIPELINE);  // 开启管道模式，代表将操作命令暂时放在管道里
-            // 分批执行（限制每次删除的键数量，避免一次性删除过多数据导致性能异常）
-            foreach (array_chunk($keys, $batchSize) as $chunk) {
-                foreach ($chunk as $key) {
-                    $pipe->del($key);
+        $keys   = self::redisScan($redis, $key);
+        $prefix = (string)$redis->getOption(Redis::OPT_PREFIX);
+        $batch  = [];
+        foreach ($keys as $name) {
+            // SCAN 返回完整键名，而 phpredis 在 DEL 时会自动补前缀。
+            if ($prefix !== '') {
+                if (!str_starts_with($name, $prefix)) {
+                    continue;
                 }
-                $pipe->exec(); // 开始执行管道里所有命令
+                $name = substr($name, strlen($prefix));
+            }
+            $batch[] = $name;
+            if (count($batch) === $batchSize) {
+                if ($redis->del($batch) === false) {
+                    return false;
+                }
+                $batch = [];
             }
         }
-        return true;
+        return $batch === [] || $redis->del($batch) !== false;
     }
     
     /**
-     * 返回实例信息
+     * 返回实例信息，配置中的 password 已脱敏，instances 仍包含原生连接对象。
      *
      * @return array
      */
     public static function queryInstance(): array
     {
+        $configs = self::$configs;
+        foreach ($configs as $name => $config) {
+            if (isset($config['password'])) {
+                $configs[$name]['password'] = '******';
+            }
+        }
+        
         $checkDb = [];
-        if (!empty(self::$instances)) {
-            foreach (self::$instances as $store_name => $store) {
-                foreach ($store as $dbindex => $instance) {
-                    $checkDb[$store_name][$dbindex] = self::getDbNum($instance);
-                }
+        foreach (self::$instances as $store => $instances) {
+            foreach ($instances as $index => $instance) {
+                $checkDb[$store][$index] = self::getDbNum($instance);
             }
         }
         return [
             'date'          => date("Y-m-d H:i:s"),
             'instances'     => self::$instances,
-            'configs'       => self::$configs,
+            'configs'       => $configs,
             'lastCheckTime' => self::$lastCheckTime,
             'checkDb'       => $checkDb,
         ];
@@ -291,9 +341,16 @@ class Cache
      */
     public static function getDbNum(Redis $redis): ?string
     {
-        // 获取当前连接的数据库编号（Redis 6.2及以上版本）
-        $clientInfo = $redis->client('INFO');
-        preg_match('/db=(\d+)/', $clientInfo, $matches);
-        return $matches[1] ?? null;
+        if ($redis instanceof CacheConnection && $redis->wasClosed()) {
+            return null;
+        }
+        
+        // 使用客户端记录的库编号，避免依赖 CLIENT INFO 的版本和权限。
+        try {
+            $index = $redis->isConnected() ? $redis->getDBNum() : false;
+            return $index === false ? null : (string)$index;
+        } catch (RedisException|ErrorException) {
+            return null;
+        }
     }
 }
